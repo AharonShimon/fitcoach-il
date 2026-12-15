@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fitcoach-il-v2';
+const CACHE_NAME = 'fitcoach-il-v3';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
