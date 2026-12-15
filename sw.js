@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fitcoach-il-v1';
+const CACHE_NAME = 'fitcoach-il-v2';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -21,17 +21,20 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+// Network-First: תמיד מושך קודם את הגרסה החדשה מ-GitHub, ורק אם אין אינטרנט משתמש בזיכרון
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  if (!event.request.url.startsWith(self.location.origin)) return;
+
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      return cached || fetch(event.request).then((response) => {
+    fetch(event.request)
+      .then((response) => {
         if (response && response.status === 200 && response.type === 'basic') {
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
         }
         return response;
-      }).catch(() => caches.match('./index.html'));
-    })
+      })
+      .catch(() => caches.match(event.request).then((cached) => cached || caches.match('./index.html')))
   );
 });
