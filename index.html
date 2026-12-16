@@ -56,6 +56,14 @@
                 padding-bottom: 0 !important;
             }
             #app-shell {
+                min-height: 100dvh !important;
+                height: 100dvh !important;
+                max-width: 100% !important;
+                border-radius: 0 !important;
+                border: none !important;
+                margin-top: 0 !important;
+            }
+        }
         @media (display-mode: standalone), (display-mode: fullscreen) {
             #mock-status-bar,
             .install-app-trigger {
@@ -65,6 +73,36 @@
         html.pwa-installed .install-app-trigger,
         html.pwa-installed #mock-status-bar {
             display: none !important;
+        }
+        /* Custom Touch-Friendly Range Sliders */
+        input[type="range"].fit-slider {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 100%;
+            height: 8px;
+            background: #e2e8f0;
+            border-radius: 9999px;
+            outline: none;
+        }
+        input[type="range"].fit-slider::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 24px;
+            height: 24px;
+            border-radius: 9999px;
+            background: #0f172a;
+            border: 3px solid #10b981;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.25);
+        }
+        input[type="range"].fit-slider::-moz-range-thumb {
+            width: 24px;
+            height: 24px;
+            border-radius: 9999px;
+            background: #0f172a;
+            border: 3px solid #10b981;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.25);
         }
         .mobile-scroll {
             overscroll-behavior-y: contain;
@@ -118,7 +156,6 @@
         <div id="mock-status-bar" class="bg-white/95 backdrop-blur-md text-slate-800 px-6 pt-2.5 pb-1.5 hidden sm:flex items-center justify-between text-[11px] font-bold select-none border-b border-slate-100">
             <div class="flex items-center gap-1.5 tabular-nums">
                 <span>10:12</span>
-                <span class="text-emerald-700 text-[9px] font-extrabold bg-emerald-50 border border-emerald-200/70 px-1.5 py-0.2 rounded-full">RLS + SHA-256</span>
             </div>
             <div class="w-24 h-4 bg-slate-900 rounded-full"></div>
             <div class="flex items-center gap-1.5 text-slate-700">
@@ -157,6 +194,9 @@
                         </div>
                     </div>
                     <div class="flex items-center gap-1.5">
+                        <button onclick="manualRefreshTrainer()" title="רענן רשימת מתאמנים" class="w-8 h-8 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-700 flex items-center justify-center transition">
+                            <i id="trainer-sync-icon" class="fa-solid fa-arrows-rotate text-xs"></i>
+                        </button>
                         <button onclick="openAddTraineeModal()" class="bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-bold text-[11px] px-3 py-2 rounded-xl flex items-center gap-1.5 shadow-xs transition">
                             <i class="fa-solid fa-plus text-emerald-400"></i>
                             <span>מתאמן</span>
@@ -406,9 +446,15 @@
         let appState = {
             currentRole: 'login',
             loginRole: 'trainee',
-            trainerAuthMode: 'password',
+            trainerAuthMode: 'otp',
             trainerOtpSent: false,
             trainerOtpEmail: '',
+            trainerOtpCooldown: 0,
+            trainerOtpTimer: null,
+            trainerOtpError: '',
+            traineeLoginStep: 1,
+            traineeLoginTz: '',
+            traineeLoginPhone: '',
             isRestoringSession: true,
             isSubmittingAuth: false,
             selectedTraineeId: null,
@@ -470,19 +516,15 @@
             } catch (e) {}
         }
 
-        function markUserActivity() {
-            try {
-                localStorage.setItem(LAST_ACTIVITY_STORAGE, String(Date.now()));
-                if (volatileSession.role === 'trainee') {
-                    saveTraineeSessionToStorage(volatileSession.tz, volatileSession.phone, volatileSession.pin);
-                }
-            } catch (e) {}
-        }
-
         function resetInactivityTimer() {
             clearTimeout(inactivityTimer);
             if (appState.currentRole === 'login') return;
-            markUserActivity();
+            try {
+                localStorage.setItem(LAST_ACTIVITY_STORAGE, String(Date.now()));
+                if (volatileSession.role === 'trainee' && volatileSession.tz && volatileSession.phone && volatileSession.pin) {
+                    saveTraineeSessionToStorage(volatileSession.tz, volatileSession.phone, volatileSession.pin);
+                }
+            } catch (e) {}
             inactivityTimer = setTimeout(() => {
                 logoutUser('התנתקת אוטומטית עקב חוסר פעילות של 30 דקות (תקן אבטחת מידע)');
             }, INACTIVITY_LIMIT_MS);
@@ -505,31 +547,126 @@
             return null;
         }
 
+        let authListenerRegistered = false;
+        let isHandlingTrainerSignIn = false;
+
+        async function completeTrainerLogin(user, successMsg = 'התחברת בהצלחה לממשק המאמן המאובטח') {
+            if (!user || isHandlingTrainerSignIn || volatileSession.role === 'trainer') return;
+            isHandlingTrainerSignIn = true;
+            try {
+                clearFailedLoginAttempts();
+                clearInterval(appState.trainerOtpTimer);
+                appState.trainerOtpSent = false;
+                appState.trainerOtpError = '';
+                appState.isRestoringSession = false;
+                volatileSession = {
+                    role: 'trainer',
+                    trainerEmail: user.email || appState.trainerOtpEmail || '',
+                    tz: '',
+                    phone: '',
+                    pin: ''
+                };
+                if (window.location.hash.includes('access_token') || window.location.search.includes('code=')) {
+                    window.history.replaceState({}, document.title, window.location.pathname);
+                }
+                await loadAllTraineesForAuthenticatedTrainer();
+                navigateToAuthenticatedRole('trainer');
+                if (successMsg) showToast(successMsg);
+            } finally {
+                isHandlingTrainerSignIn = false;
+            }
+        }
+
         function ensureSupabaseClient() {
             const keys = getEffectiveSupabaseKeys();
             if (!keys || !window.supabase) return null;
             if (!supabaseClient) {
-                supabaseClient = window.supabase.createClient(keys.url, keys.anonKey);
+                supabaseClient = window.supabase.createClient(keys.url, keys.anonKey, {
+                    auth: {
+                        persistSession: true,
+                        autoRefreshToken: true,
+                        detectSessionInUrl: true
+                    }
+                });
+            }
+            if (!authListenerRegistered && supabaseClient) {
+                authListenerRegistered = true;
+                supabaseClient.auth.onAuthStateChange(async (event, session) => {
+                    if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session && session.user) {
+                        if (volatileSession.role !== 'trainer') {
+                            await completeTrainerLogin(session.user, 'התחברת בהצלחה לממשק המאמן!');
+                        }
+                    }
+                });
             }
             return supabaseClient;
         }
 
+        function createDefaultWeeklyPlan(activeDays = ['sun', 'tue', 'thu']) {
+            const set = new Set(activeDays);
+            return {
+                sun: { title: set.has('sun') ? 'אימון כוח - גוף מלא' : 'יום מנוחה', type: set.has('sun') ? 'hybrid' : 'rest', dayNote: set.has('sun') ? 'חימום 5 דקות לפני תחילת הסטים.' : 'הליכה קלה והתאוששות.', exercises: [] },
+                mon: { title: set.has('mon') ? 'פלג גוף עליון וקליסטניקס' : 'יום מנוחה', type: set.has('mon') ? 'hybrid' : 'rest', dayNote: '', exercises: [] },
+                tue: { title: set.has('tue') ? 'אימון כוח וקליסטניקס' : 'יום מנוחה', type: set.has('tue') ? 'hybrid' : 'rest', dayNote: '', exercises: [] },
+                wed: { title: set.has('wed') ? 'אימון רגליים וליבה' : 'יום מנוחה', type: set.has('wed') ? 'gym' : 'rest', dayNote: '', exercises: [] },
+                thu: { title: set.has('thu') ? 'אימון מסכם לשבוע' : 'יום מנוחה', type: set.has('thu') ? 'hybrid' : 'rest', dayNote: '', exercises: [] },
+                fri: { title: set.has('fri') ? 'אימון קליסטניקס ומשקל גוף' : 'מנוחה', type: set.has('fri') ? 'calisthenics' : 'rest', dayNote: '', exercises: [] },
+                sat: { title: set.has('sat') ? 'אימון שחרור ותנועה' : 'מנוחה', type: set.has('sat') ? 'calisthenics' : 'rest', dayNote: '', exercises: [] }
+            };
+        }
+
         function mapDbRowToTrainee(row) {
+            const defaultPlan = createDefaultWeeklyPlan();
+            const mergedPlan = {};
+            DAYS_OF_WEEK.forEach(d => {
+                const rawDay = row.weekly_plan && row.weekly_plan[d.key] ? row.weekly_plan[d.key] : defaultPlan[d.key];
+                mergedPlan[d.key] = {
+                    title: rawDay.title || defaultPlan[d.key].title,
+                    type: rawDay.type || defaultPlan[d.key].type,
+                    dayNote: rawDay.dayNote || '',
+                    exercises: Array.isArray(rawDay.exercises) ? rawDay.exercises : []
+                };
+            });
+
+            const rawMetrics = row.metrics || {};
+            const weight = Number(rawMetrics.weight) || 75;
+            const targetWeight = Number(row.target_weight) || 70;
+            const rawNutrition = row.nutrition || {};
+
             return {
                 id: row.id,
-                name: row.name,
+                name: row.name || 'מתאמן',
                 tzLast4: row.tz_last4 || '0000',
-                phone: row.phone,
-                age: row.age || 28,
-                heightCm: row.height_cm || 175,
-                goalType: row.goal_type || 'loss',
-                goalTitle: row.goal_title || 'יעד אישי',
-                targetWeight: Number(row.target_weight) || 75,
-                metrics: row.metrics,
-                historyWeights: row.history_weights || [],
+                phone: row.phone || '',
+                age: Number(row.age) || 28,
+                heightCm: Number(row.height_cm) || 175,
+                goalType: row.goal_type || (targetWeight < weight ? 'loss' : 'gain'),
+                goalTitle: row.goal_title || `יעד: ${targetWeight} ק״ג`,
+                targetWeight,
+                metrics: {
+                    weight,
+                    bodyFat: Number(rawMetrics.bodyFat) || 18,
+                    muscleMass: Number(rawMetrics.muscleMass) || 33,
+                    waistCm: Number(rawMetrics.waistCm) || 82,
+                    chestArmCm: rawMetrics.chestArmCm || '98 / 34.0',
+                    weeklyRate: Number(rawMetrics.weeklyRate) || (targetWeight < weight ? -0.45 : 0.35)
+                },
+                historyWeights: Array.isArray(row.history_weights) && row.history_weights.length > 0 ? row.history_weights : [weight],
                 weeklyCoachNote: row.weekly_coach_note || '',
-                weeklyPlan: row.weekly_plan,
-                nutrition: row.nutrition,
+                weeklyPlan: mergedPlan,
+                nutrition: {
+                    calorieTarget: Number(rawNutrition.calorieTarget) || 2000,
+                    caloriesConsumed: Number(rawNutrition.caloriesConsumed) || 0,
+                    proteinTarget: Number(rawNutrition.proteinTarget) || 150,
+                    proteinConsumed: Number(rawNutrition.proteinConsumed) || 0,
+                    carbsTarget: Number(rawNutrition.carbsTarget) || 200,
+                    carbsConsumed: Number(rawNutrition.carbsConsumed) || 0,
+                    fatsTarget: Number(rawNutrition.fatsTarget) || 60,
+                    fatsConsumed: Number(rawNutrition.fatsConsumed) || 0,
+                    waterGlasses: Number(rawNutrition.waterGlasses) || 0,
+                    waterTarget: Number(rawNutrition.waterTarget) || 10,
+                    meals: Array.isArray(rawNutrition.meals) ? rawNutrition.meals : []
+                },
                 healthSync: row.health_sync !== false
             };
         }
@@ -574,6 +711,15 @@
                 .subscribe();
         }
 
+        async function manualRefreshTrainer() {
+            const icon = document.getElementById('trainer-sync-icon');
+            if (icon) icon.classList.add('fa-spin');
+            await loadAllTraineesForAuthenticatedTrainer();
+            renderTrainerDashboard();
+            if (icon) icon.classList.remove('fa-spin');
+            showToast(`רשימת המתאמנים עודכנה (${trainees.length})`, 'info');
+        }
+
         async function syncTrainerChangesToCloud(t, rawTz = null, rawPin = null) {
             const sb = ensureSupabaseClient();
             if (!sb || !t) return false;
@@ -596,7 +742,14 @@
                 p_health_sync: t.healthSync !== false
             });
             if (error) {
-                showToast('שגיאת סנכרון מאובטח: ' + error.message, 'warning');
+                const msg = String(error.message || '');
+                if (msg.includes('duplicate key') || msg.includes('tz_hash')) {
+                    showToast('מתאמן עם מספר תעודת זהות זה כבר רשום במערכת', 'warning');
+                } else if (msg.includes('Unauthorized')) {
+                    showToast('פג תוקף החיבור — נא להתחבר מחדש כמאמן', 'warning');
+                } else {
+                    showToast('שגיאה בשמירת הנתונים: ' + msg, 'warning');
+                }
                 return false;
             }
             return true;
@@ -955,81 +1108,104 @@
         function setLoginRole(role) {
             appState.loginRole = role;
             appState.trainerOtpSent = false;
+            appState.trainerOtpError = '';
+            appState.traineeLoginStep = 1;
             renderLoginScreen();
         }
 
         function setTrainerAuthMode(mode) {
             appState.trainerAuthMode = mode;
             appState.trainerOtpSent = false;
+            appState.trainerOtpError = '';
             renderLoginScreen();
         }
 
-        function handleOtpBoxInput(idx, el) {
-            el.value = el.value.replace(/\D/g, '').slice(-1);
-            if (el.value && idx < 5) {
-                const next = document.getElementById('trainer-otp-' + (idx + 1));
-                if (next) next.focus();
+        function translateSupabaseOtpError(err) {
+            const raw = String((err && err.message) || err || '');
+            const msg = raw.toLowerCase();
+            if (msg.includes('rate limit') || msg.includes('security purposes') || msg.includes('too many')) {
+                return 'חרגת ממגבלת שליחת המיילים הזמנית של השרת (2 מיילים בשעה בחינם). המתן מעט, היכנס עם סיסמה, או חבר שרת SMTP חינמי ב-Supabase.';
             }
-        }
-
-        function handleOtpBoxKeyDown(idx, e) {
-            if (e.key === 'Backspace' && !e.target.value && idx > 0) {
-                const prev = document.getElementById('trainer-otp-' + (idx - 1));
-                if (prev) prev.focus();
+            if (msg.includes('signups not allowed') || msg.includes('user not found') || msg.includes('otp_disabled')) {
+                return 'כתובת המייל אינה רשומה כמאמן ב-Supabase (Authentication -> Users).';
             }
+            if (msg.includes('expired') || msg.includes('invalid') || msg.includes('token')) {
+                return 'קוד ה-OTP שגוי או שפג תוקפו. בקש קוד חדש ונסה שוב.';
+            }
+            return 'שגיאת OTP: ' + (raw || 'בדוק חיבור אינטרנט והגדרות Supabase');
         }
 
-        function handleOtpBoxPaste(e) {
-            const pasted = (e.clipboardData || window.clipboardData).getData('text').replace(/\D/g, '').slice(0, 6);
-            if (!pasted) return;
-            e.preventDefault();
-            pasted.split('').forEach((digit, idx) => {
-                const box = document.getElementById('trainer-otp-' + idx);
-                if (box) box.value = digit;
-            });
-            const focusIdx = Math.min(5, pasted.length - 1);
-            const focusEl = document.getElementById('trainer-otp-' + focusIdx);
-            if (focusEl) focusEl.focus();
+        function startTrainerOtpCooldown() {
+            clearInterval(appState.trainerOtpTimer);
+            appState.trainerOtpCooldown = 60;
+            appState.trainerOtpTimer = setInterval(() => {
+                if (appState.trainerOtpCooldown > 0) {
+                    appState.trainerOtpCooldown--;
+                    const el = document.getElementById('trainer-otp-cooldown');
+                    if (el) {
+                        el.textContent = appState.trainerOtpCooldown > 0
+                            ? `שליחה חוזרת בעוד ${appState.trainerOtpCooldown} שנ׳`
+                            : 'שלח קוד חדש למייל';
+                    }
+                } else {
+                    clearInterval(appState.trainerOtpTimer);
+                    if (appState.currentRole === 'login' && appState.trainerOtpSent) {
+                        renderLoginScreen();
+                    }
+                }
+            }, 1000);
         }
 
-        async function requestTrainerEmailOtp(e) {
-            e.preventDefault();
+        async function requestTrainerEmailOtp(e, isResend = false) {
+            if (e) e.preventDefault();
             if (appState.isSubmittingAuth) return;
+            if (isResend && appState.trainerOtpCooldown > 0) return;
 
             const sb = ensureSupabaseClient();
             if (!sb) {
-                openCloudConfigModal();
-                showToast('יש לחבר תחילה את מפתחות Supabase', 'warning');
+                showToast('שירות ההתחברות אינו זמין כרגע', 'warning');
                 return;
             }
 
-            const email = document.getElementById('trainer-otp-email-input').value.trim();
-            if (!email) return;
+            const emailEl = document.getElementById('trainer-otp-email-input');
+            const email = isResend ? appState.trainerOtpEmail : (emailEl ? emailEl.value.trim() : '');
+            if (!email) {
+                showToast('נא להזין כתובת אימייל מאמן', 'warning');
+                return;
+            }
 
+            appState.trainerOtpEmail = email;
+            appState.trainerOtpError = '';
             appState.isSubmittingAuth = true;
             renderLoginScreen();
 
             try {
+                const redirectUrl = window.location.origin + window.location.pathname;
                 const { error } = await sb.auth.signInWithOtp({
                     email,
-                    options: { shouldCreateUser: false }
+                    options: {
+                        shouldCreateUser: false,
+                        emailRedirectTo: redirectUrl
+                    }
                 });
                 appState.isSubmittingAuth = false;
 
                 if (error) {
+                    appState.trainerOtpError = translateSupabaseOtpError(error);
                     renderLoginScreen();
-                    showToast('שגיאה בשליחת קוד OTP: ודא שהאימייל רשום כמאמן ב-Supabase', 'warning');
+                    showToast(appState.trainerOtpError, 'warning');
                     return;
                 }
 
-                appState.trainerOtpEmail = email;
                 appState.trainerOtpSent = true;
+                startTrainerOtpCooldown();
                 renderLoginScreen();
-                showToast('קוד OTP חד-פעמי בן 6 ספרות נשלח למייל שלך!', 'info');
+                showToast('קוד OTP נשלח למייל שלך! בדוק גם בתיקיית הספאם.', 'info');
             } catch (err) {
                 appState.isSubmittingAuth = false;
+                appState.trainerOtpError = translateSupabaseOtpError(err);
                 renderLoginScreen();
-                showToast('שגיאת תקשורת בשליחת OTP', 'warning');
+                showToast(appState.trainerOtpError, 'warning');
             }
         }
 
@@ -1040,52 +1216,79 @@
             const sb = ensureSupabaseClient();
             if (!sb) return;
 
-            let token = '';
-            for (let i = 0; i < 6; i++) {
-                const box = document.getElementById('trainer-otp-' + i);
-                token += box ? box.value : '';
-            }
-            if (token.length !== 6) {
-                showToast('נא להזין את כל 6 הספרות מהמייל', 'warning');
+            const codeEl = document.getElementById('trainer-otp-code-input');
+            const token = codeEl ? codeEl.value.replace(/\D/g, '').trim() : '';
+            if (token.length < 6) {
+                showToast('נא להזין את קוד ה-OTP המלא מהמייל (6–8 ספרות)', 'warning');
                 return;
             }
 
+            appState.trainerOtpError = '';
             appState.isSubmittingAuth = true;
             renderLoginScreen();
 
             try {
-                const { data, error } = await sb.auth.verifyOtp({
+                let result = await sb.auth.verifyOtp({
                     email: appState.trainerOtpEmail,
                     token,
                     type: 'email'
                 });
+
+                // גיבוי אוטומטי במידה והטוקן שנשלח הוא מסוג magiclink
+                if (result.error) {
+                    const fallback = await sb.auth.verifyOtp({
+                        email: appState.trainerOtpEmail,
+                        token,
+                        type: 'magiclink'
+                    });
+                    if (!fallback.error && fallback.data && fallback.data.user) {
+                        result = fallback;
+                    }
+                }
+
                 appState.isSubmittingAuth = false;
 
-                if (error || !data || !data.user) {
+                if (result.error || !result.data || !result.data.user) {
                     recordFailedLoginAttempt();
+                    appState.trainerOtpError = translateSupabaseOtpError(result.error);
                     renderLoginScreen();
-                    showToast('קוד ה-OTP שגוי או שפג תוקפו', 'warning');
+                    showToast(appState.trainerOtpError, 'warning');
                     return;
                 }
 
-                clearFailedLoginAttempts();
-                appState.trainerOtpSent = false;
-                volatileSession = {
-                    role: 'trainer',
-                    trainerEmail: data.user.email || appState.trainerOtpEmail,
-                    tz: '',
-                    phone: '',
-                    pin: ''
-                };
-
-                await loadAllTraineesForAuthenticatedTrainer();
-                navigateToAuthenticatedRole('trainer');
-                showToast('אומתת בהצלחה עם קוד OTP חד-פעמי!');
+                await completeTrainerLogin(result.data.user, 'אומתת בהצלחה עם קוד OTP חד-פעמי!');
             } catch (err) {
                 appState.isSubmittingAuth = false;
+                appState.trainerOtpError = translateSupabaseOtpError(err);
                 renderLoginScreen();
-                showToast('שגיאה באימות קוד ה-OTP', 'warning');
+                showToast(appState.trainerOtpError, 'warning');
             }
+        }
+
+        function proceedTraineeToOtpStep(e) {
+            e.preventDefault();
+            const tzEl = document.getElementById('login-tz-input');
+            const phoneEl = document.getElementById('login-phone-input');
+            const tz = tzEl ? tzEl.value.replace(/\D/g, '') : '';
+            const phone = phoneEl ? phoneEl.value.trim() : '';
+
+            if (!isValidIsraeliId(tz)) {
+                showToast('מספר תעודת הזהות אינו תקין (נדרשות 9 ספרות תקניות)', 'warning');
+                return;
+            }
+            if (!/^05\d{8}$/.test(phone.replace(/\D/g, ''))) {
+                showToast('נא להזין מספר טלפון נייד ישראלי תקין (05X-XXXXXXX)', 'warning');
+                return;
+            }
+
+            appState.traineeLoginTz = tz;
+            appState.traineeLoginPhone = phone;
+            appState.traineeLoginStep = 2;
+            renderLoginScreen();
+            setTimeout(() => {
+                const pinBox = document.getElementById('login-pin-input');
+                if (pinBox) pinBox.focus();
+            }, 50);
         }
 
         async function submitTraineeLogin(e) {
@@ -1101,25 +1304,17 @@
 
             const sb = ensureSupabaseClient();
             if (!sb) {
-                openCloudConfigModal();
-                showToast('יש לחבר תחילה את מפתחות Supabase', 'warning');
+                showToast('שירות ההתחברות אינו זמין כרגע', 'warning');
                 return;
             }
 
-            const tz = document.getElementById('login-tz-input').value.replace(/\D/g, '');
-            const phone = document.getElementById('login-phone-input').value.trim();
-            const pin = document.getElementById('login-pin-input').value.trim();
+            const tz = appState.traineeLoginTz;
+            const phone = appState.traineeLoginPhone;
+            const pinEl = document.getElementById('login-pin-input');
+            const pin = pinEl ? pinEl.value.replace(/\D/g, '').trim() : '';
 
-            if (!isValidIsraeliId(tz)) {
-                showToast('מספר תעודת הזהות אינו תקין (נדרשות 9 ספרות תקניות)', 'warning');
-                return;
-            }
-            if (!/^05\d{8}$/.test(phone.replace(/\D/g, ''))) {
-                showToast('נא להזין מספר טלפון נייד ישראלי תקין', 'warning');
-                return;
-            }
             if (pin.length < 4) {
-                showToast('נא להזין את קוד הגישה האישי שקיבלת מהמאמן', 'warning');
+                showToast('נא להזין את קוד האימות (6 ספרות) שקיבלת מהמאמן', 'warning');
                 return;
             }
 
@@ -1142,12 +1337,13 @@
                         showToast('החשבון ננעל ל-15 דקות עקב ניסיונות שגויים מרובים.', 'warning');
                     } else {
                         const left = Math.max(0, 5 - failInfo.attempts);
-                        showToast(`פרטי הזיהוי או קוד הגישה שגויים (נותרו ${left} ניסיונות)`, 'warning');
+                        showToast(`פרטי הזיהוי או קוד ה-OTP שגויים (נותרו ${left} ניסיונות)`, 'warning');
                     }
                     return;
                 }
 
                 clearFailedLoginAttempts();
+                appState.traineeLoginStep = 1;
                 const traineeProfile = mapDbRowToTrainee(data);
                 trainees = [traineeProfile];
                 appState.selectedTraineeId = traineeProfile.id;
@@ -1184,8 +1380,7 @@
 
             const sb = ensureSupabaseClient();
             if (!sb) {
-                openCloudConfigModal();
-                showToast('יש לחבר תחילה את מפתחות Supabase', 'warning');
+                showToast('שירות ההתחברות אינו זמין כרגע', 'warning');
                 return;
             }
 
@@ -1206,18 +1401,7 @@
                     return;
                 }
 
-                clearFailedLoginAttempts();
-                volatileSession = {
-                    role: 'trainer',
-                    trainerEmail: data.user.email || email,
-                    tz: '',
-                    phone: '',
-                    pin: ''
-                };
-
-                await loadAllTraineesForAuthenticatedTrainer();
-                navigateToAuthenticatedRole('trainer');
-                showToast('התחברת בהצלחה לממשק המאמן המאובטח');
+                await completeTrainerLogin(data.user, 'התחברת בהצלחה לממשק המאמן המאובטח');
             } catch (err) {
                 appState.isSubmittingAuth = false;
                 renderLoginScreen();
@@ -1227,9 +1411,13 @@
 
         async function logoutUser(msg = null) {
             clearTimeout(inactivityTimer);
+            clearInterval(appState.trainerOtpTimer);
             stopTraineeLiveSync();
             clearInterval(appState.restTimerInterval);
             appState.restTimerRunning = false;
+            appState.trainerOtpSent = false;
+            appState.trainerOtpError = '';
+            appState.traineeLoginStep = 1;
             clearTraineeSessionStorage();
             try {
                 localStorage.removeItem(LAST_ACTIVITY_STORAGE);
@@ -1269,7 +1457,6 @@
 
             const isTrainer = appState.loginRole === 'trainer';
             const isOtpMode = appState.trainerAuthMode === 'otp';
-            const hasCloud = Boolean(getEffectiveSupabaseKeys());
             const lockState = getLockoutState();
             const isLocked = lockState.lockedUntil && Date.now() < lockState.lockedUntil;
             const installed = isAppInstalled();
@@ -1282,22 +1469,16 @@
                         </div>
                         <div>
                             <h1 class="text-2xl font-black tracking-tight text-slate-900">FitCoach <span class="text-emerald-600">IL</span></h1>
-                            <p class="text-xs text-slate-500 font-medium mt-0.5">מערכת מאובטחת למעקב אימונים ותזונה</p>
+                            <p class="text-xs text-slate-500 font-medium mt-0.5">מעקב אימונים, תזונה והתקדמות אישית</p>
                         </div>
-                        <div class="flex items-center justify-center gap-1.5 flex-wrap">
-                            <button type="button" onclick="openCloudConfigModal()" class="inline-flex items-center gap-1.5 border text-[10px] font-bold px-3 py-1 rounded-full transition ${
-                                hasCloud ? 'bg-emerald-50 border-emerald-200/80 text-emerald-800' : 'bg-amber-50 border-amber-200/80 text-amber-900'
-                            }">
-                                <span class="w-1.5 h-1.5 rounded-full ${hasCloud ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'}"></span>
-                                <span>${hasCloud ? 'שרת מאובטח מחובר • RLS + bcrypt' : 'הגדר חיבור שרת Supabase'}</span>
-                            </button>
-                            ${!installed ? `
-                                <button type="button" onclick="openInstallAppModal()" class="install-app-trigger inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[10px] text-slate-800 font-extrabold px-2.5 py-1 rounded-full transition">
+                        ${!installed ? `
+                            <div class="flex items-center justify-center">
+                                <button type="button" onclick="openInstallAppModal()" class="install-app-trigger inline-flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 text-[11px] text-emerald-800 font-extrabold px-3 py-1 rounded-full transition">
                                     <i class="fa-solid fa-mobile-screen-button"></i>
-                                    <span>התקן בנייד</span>
+                                    <span>התקן אפליקציה בנייד</span>
                                 </button>
-                            ` : ''}
-                        </div>
+                            </div>
+                        ` : ''}
                     </div>
 
                     <div class="bg-slate-200/70 p-1 rounded-2xl grid grid-cols-2 gap-1">
@@ -1325,58 +1506,126 @@
                     ${!isTrainer ? `
                         <div class="bg-white rounded-3xl p-5 shadow-card border border-slate-200/70 space-y-4">
                             <div class="flex items-center justify-between">
-                                <span class="text-xs font-extrabold text-slate-900">זיהוי מתאמן מאובטח</span>
-                                <span class="text-[10px] bg-emerald-50 text-emerald-700 px-2.5 py-0.5 rounded-full font-bold">מוצפן מקצה לקצה</span>
+                                <span class="text-xs font-extrabold text-slate-900">זיהוי מתאמן מאובטח (${appState.traineeLoginStep}/2)</span>
+                                <span class="text-[10px] bg-emerald-50 text-emerald-700 px-2.5 py-0.5 rounded-full font-bold">אימות דו-שלבי</span>
                             </div>
 
-                            <form onsubmit="submitTraineeLogin(event)" class="space-y-3" autocomplete="off">
-                                <div>
-                                    <label class="block text-xs font-bold text-slate-700 mb-1">מספר תעודת זהות (9 ספרות)</label>
-                                    <div class="relative">
-                                        <i class="fa-solid fa-id-card absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
-                                        <input type="text" id="login-tz-input" inputmode="numeric" maxlength="9" placeholder="הזן 9 ספרות" required class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm tabular-nums font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500 transition">
+                            ${appState.traineeLoginStep === 1 ? `
+                                <form onsubmit="proceedTraineeToOtpStep(event)" class="space-y-3" autocomplete="off">
+                                    <div>
+                                        <label class="block text-xs font-bold text-slate-700 mb-1">מספר תעודת זהות (9 ספרות)</label>
+                                        <div class="relative">
+                                            <i class="fa-solid fa-id-card absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
+                                            <input type="text" id="login-tz-input" value="${escapeHTML(appState.traineeLoginTz)}" inputmode="numeric" maxlength="9" placeholder="הזן 9 ספרות" required class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm tabular-nums font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500 transition">
+                                        </div>
                                     </div>
-                                </div>
 
-                                <div>
-                                    <label class="block text-xs font-bold text-slate-700 mb-1">טלפון נייד רשום</label>
-                                    <div class="relative">
-                                        <i class="fa-solid fa-mobile-screen absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
-                                        <input type="tel" id="login-phone-input" placeholder="05X-XXXXXXX" required class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm tabular-nums font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500 transition">
+                                    <div>
+                                        <label class="block text-xs font-bold text-slate-700 mb-1">טלפון נייד רשום</label>
+                                        <div class="relative">
+                                            <i class="fa-solid fa-mobile-screen absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
+                                            <input type="tel" id="login-phone-input" value="${escapeHTML(appState.traineeLoginPhone)}" placeholder="05X-XXXXXXX" required class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm tabular-nums font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500 transition">
+                                        </div>
                                     </div>
-                                </div>
 
-                                <div>
-                                    <label class="block text-xs font-bold text-slate-700 mb-1">קוד אימות אישי (6 ספרות מהמאמן בוואטסאפ)</label>
-                                    <div class="relative">
-                                        <i class="fa-solid fa-key absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
-                                        <input type="password" id="login-pin-input" inputmode="numeric" maxlength="8" placeholder="••••••" required class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm tabular-nums font-bold text-slate-900 tracking-widest focus:bg-white focus:outline-none focus:border-emerald-500 transition">
+                                    <button type="submit" ${isLocked ? 'disabled' : ''} class="w-full bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2 mt-1">
+                                        <span>המשך להזנת קוד OTP</span>
+                                        <i class="fa-solid fa-arrow-left text-emerald-400 text-xs"></i>
+                                    </button>
+                                </form>
+                            ` : `
+                                <form onsubmit="submitTraineeLogin(event)" class="space-y-3.5" autocomplete="off">
+                                    <div class="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 flex items-center justify-between text-xs">
+                                        <div>
+                                            <div class="font-extrabold text-slate-800 tabular-nums" dir="ltr">*****${escapeHTML(appState.traineeLoginTz.slice(-4))}</div>
+                                            <div class="text-[11px] text-slate-500 tabular-nums">${escapeHTML(appState.traineeLoginPhone)}</div>
+                                        </div>
+                                        <button type="button" onclick="appState.traineeLoginStep = 1; renderLoginScreen();" class="text-emerald-700 font-bold hover:underline text-[11px]">שנה פרטים</button>
                                     </div>
-                                </div>
 
-                                <button type="submit" ${appState.isSubmittingAuth || isLocked ? 'disabled' : ''} class="w-full bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2 mt-1">
-                                    <i class="fa-solid fa-lock-open text-emerald-400 text-xs"></i>
-                                    <span>${appState.isSubmittingAuth ? 'מאמת מול השרת...' : 'כניסה מאובטחת לאפליקציה'}</span>
-                                </button>
-                            </form>
+                                    <div>
+                                        <label class="block text-xs font-bold text-slate-700 mb-1.5 text-center">הזן קוד אימות אישי (OTP מהמאמן)</label>
+                                        <input type="text" id="login-pin-input" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="000000" required dir="ltr" class="w-full bg-slate-50 border-2 border-slate-200 rounded-2xl py-3 text-center text-2xl font-black tabular-nums tracking-[0.4em] text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500 transition">
+                                    </div>
+
+                                    <button type="submit" ${appState.isSubmittingAuth || isLocked ? 'disabled' : ''} class="w-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2">
+                                        <i class="fa-solid fa-lock-open text-xs"></i>
+                                        <span>${appState.isSubmittingAuth ? 'מאמת מול השרת...' : 'אמת קוד והיכנס לאפליקציה'}</span>
+                                    </button>
+
+                                    <p class="text-[11px] text-center text-slate-500 leading-relaxed">
+                                        לא קיבלת או שכחת את הקוד? בקש מהמאמן ללחוץ על <strong>"שלח OTP"</strong> בכרטיס שלך.
+                                    </p>
+                                </form>
+                            `}
                         </div>
                     ` : `
                         <div class="bg-white rounded-3xl p-5 shadow-card border border-slate-200/70 space-y-4">
                             <div class="flex items-center justify-between gap-2">
                                 <span class="text-xs font-extrabold text-slate-900">כניסת מאמן מוסמך</span>
                                 <div class="flex bg-slate-100 p-0.5 rounded-xl text-[10px] font-bold">
-                                    <button type="button" onclick="setTrainerAuthMode('password')" class="px-2.5 py-1 rounded-lg transition ${!isOtpMode ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}">סיסמה</button>
                                     <button type="button" onclick="setTrainerAuthMode('otp')" class="px-2.5 py-1 rounded-lg transition ${isOtpMode ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-500'}">קוד OTP למייל</button>
+                                    <button type="button" onclick="setTrainerAuthMode('password')" class="px-2.5 py-1 rounded-lg transition ${!isOtpMode ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}">סיסמה</button>
                                 </div>
                             </div>
 
-                            ${!isOtpMode ? `
+                            ${appState.trainerOtpError ? `
+                                <div class="bg-amber-50 border border-amber-200 text-amber-950 rounded-2xl p-3 text-[11px] leading-relaxed flex items-start gap-2">
+                                    <i class="fa-solid fa-triangle-exclamation text-amber-600 mt-0.5"></i>
+                                    <span>${escapeHTML(appState.trainerOtpError)}</span>
+                                </div>
+                            ` : ''}
+
+                            ${isOtpMode ? (
+                                !appState.trainerOtpSent ? `
+                                    <form onsubmit="requestTrainerEmailOtp(event, false)" class="space-y-3">
+                                        <p class="text-[11px] text-slate-500 leading-relaxed">קוד OTP חד-פעמי (וקישור כניסה מהירה) יישלחו למייל המאמן שלך בחינם.</p>
+                                        <div>
+                                            <label class="block text-xs font-bold text-slate-700 mb-1">אימייל מאמן רשום</label>
+                                            <div class="relative">
+                                                <i class="fa-solid fa-envelope absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
+                                                <input type="email" id="trainer-otp-email-input" value="${escapeHTML(appState.trainerOtpEmail)}" placeholder="coach@example.com" required dir="ltr" class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-indigo-500 transition">
+                                            </div>
+                                        </div>
+                                        <button type="submit" ${appState.isSubmittingAuth || isLocked ? 'disabled' : ''} class="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2">
+                                            <i class="fa-solid fa-paper-plane text-xs"></i>
+                                            <span>${appState.isSubmittingAuth ? 'שולח קוד OTP...' : 'שלח קוד OTP למייל'}</span>
+                                        </button>
+                                    </form>
+                                ` : `
+                                    <form onsubmit="verifyTrainerEmailOtp(event)" class="space-y-3.5">
+                                        <div class="bg-indigo-50/70 border border-indigo-100 rounded-2xl p-3 text-[11px] text-indigo-950 space-y-1">
+                                            <div class="flex items-center justify-between">
+                                                <span>נשלח אל <strong dir="ltr">${escapeHTML(appState.trainerOtpEmail)}</strong></span>
+                                                <button type="button" onclick="appState.trainerOtpSent = false; appState.trainerOtpError = ''; renderLoginScreen();" class="text-indigo-700 font-extrabold hover:underline">החלף מייל</button>
+                                            </div>
+                                            <div class="text-slate-600">הזן את הקוד מהמייל (או לחץ ישירות על קישור ההתחברות במייל).</div>
+                                        </div>
+
+                                        <div>
+                                            <label class="block text-xs font-bold text-slate-700 mb-1.5 text-center">הזן קוד OTP חד-פעמי (6–8 ספרות)</label>
+                                            <input type="text" id="trainer-otp-code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="000000" required dir="ltr" class="w-full bg-slate-50 border-2 border-slate-200 rounded-2xl py-3 text-center text-2xl font-black tabular-nums tracking-[0.4em] text-slate-900 focus:bg-white focus:outline-none focus:border-indigo-500 transition">
+                                        </div>
+
+                                        <button type="submit" ${appState.isSubmittingAuth || isLocked ? 'disabled' : ''} class="w-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2">
+                                            <i class="fa-solid fa-circle-check"></i>
+                                            <span>${appState.isSubmittingAuth ? 'מאמת קוד...' : 'אמת קוד OTP והיכנס'}</span>
+                                        </button>
+
+                                        <div class="text-center">
+                                            <button type="button" onclick="requestTrainerEmailOtp(null, true)" ${appState.trainerOtpCooldown > 0 ? 'disabled' : ''} id="trainer-otp-cooldown" class="text-[11px] font-bold text-indigo-600 disabled:text-slate-400 hover:underline">
+                                                ${appState.trainerOtpCooldown > 0 ? `שליחה חוזרת בעוד ${appState.trainerOtpCooldown} שנ׳` : 'שלח קוד חדש למייל'}
+                                            </button>
+                                        </div>
+                                    </form>
+                                `
+                            ) : `
                                 <form onsubmit="submitTrainerLogin(event)" class="space-y-3">
                                     <div>
                                         <label class="block text-xs font-bold text-slate-700 mb-1">אימייל מאמן</label>
                                         <div class="relative">
                                             <i class="fa-solid fa-envelope absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
-                                            <input type="email" id="trainer-email-input" placeholder="coach@example.com" required dir="ltr" class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-indigo-500 transition">
+                                            <input type="email" id="trainer-email-input" value="${escapeHTML(appState.trainerOtpEmail)}" placeholder="coach@example.com" required dir="ltr" class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-indigo-500 transition">
                                         </div>
                                     </div>
 
@@ -1391,40 +1640,6 @@
                                     <button type="submit" ${appState.isSubmittingAuth || isLocked ? 'disabled' : ''} class="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2 mt-1">
                                         <i class="fa-solid fa-shield-check text-xs"></i>
                                         <span>${appState.isSubmittingAuth ? 'מתחבר...' : 'התחבר לממשק המאמן'}</span>
-                                    </button>
-                                </form>
-                            ` : !appState.trainerOtpSent ? `
-                                <form onsubmit="requestTrainerEmailOtp(event)" class="space-y-3">
-                                    <p class="text-[11px] text-slate-500 leading-relaxed">קוד אימות חד-פעמי בן 6 ספרות יישלח ישירות לכתובת האימייל של המאמן (ללא עלות • 0 ₪).</p>
-                                    <div>
-                                        <label class="block text-xs font-bold text-slate-700 mb-1">אימייל מאמן רשום</label>
-                                        <div class="relative">
-                                            <i class="fa-solid fa-envelope absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
-                                            <input type="email" id="trainer-otp-email-input" value="${escapeHTML(appState.trainerOtpEmail)}" placeholder="coach@example.com" required dir="ltr" class="w-full bg-slate-50 border border-slate-200 rounded-2xl pr-10 pl-3 py-2.5 text-sm font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-indigo-500 transition">
-                                        </div>
-                                    </div>
-                                    <button type="submit" ${appState.isSubmittingAuth || isLocked ? 'disabled' : ''} class="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2">
-                                        <i class="fa-solid fa-paper-plane text-xs"></i>
-                                        <span>${appState.isSubmittingAuth ? 'שולח קוד...' : 'שלח קוד OTP למייל'}</span>
-                                    </button>
-                                </form>
-                            ` : `
-                                <form onsubmit="verifyTrainerEmailOtp(event)" class="space-y-4">
-                                    <div class="flex items-center justify-between text-[11px]">
-                                        <span class="text-slate-600">נשלח אל <strong dir="ltr">${escapeHTML(appState.trainerOtpEmail)}</strong></span>
-                                        <button type="button" onclick="appState.trainerOtpSent = false; renderLoginScreen();" class="text-indigo-600 font-bold hover:underline">החלף מייל</button>
-                                    </div>
-                                    <div class="grid grid-cols-6 gap-1.5" dir="ltr" onpaste="handleOtpBoxPaste(event)">
-                                        ${[0, 1, 2, 3, 4, 5].map(idx => `
-                                            <input type="text" id="trainer-otp-${idx}" inputmode="numeric" maxlength="1"
-                                                oninput="handleOtpBoxInput(${idx}, this)"
-                                                onkeydown="handleOtpBoxKeyDown(${idx}, event)"
-                                                class="w-full h-12 text-center text-lg font-extrabold tabular-nums bg-slate-50 border-2 border-slate-200 rounded-2xl focus:bg-white focus:outline-none focus:border-indigo-500 text-slate-900 transition">
-                                        `).join('')}
-                                    </div>
-                                    <button type="submit" ${appState.isSubmittingAuth || isLocked ? 'disabled' : ''} class="w-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold text-sm py-3.5 rounded-2xl shadow-soft transition flex items-center justify-center gap-2">
-                                        <i class="fa-solid fa-circle-check"></i>
-                                        <span>${appState.isSubmittingAuth ? 'מאמת קוד...' : 'אמת קוד OTP והיכנס'}</span>
                                     </button>
                                 </form>
                             `}
@@ -1497,9 +1712,9 @@
                         </div>
                     </div>
                 </div>
-                <button onclick="openResetTraineePinModal()" title="אפס קוד גישה למתאמן" class="bg-slate-100 hover:bg-amber-50 text-slate-700 hover:text-amber-800 border border-slate-200/80 px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1 transition">
+                <button onclick="openResetTraineePinModal()" title="הנפק ושלח קוד OTP למתאמן" class="bg-slate-100 hover:bg-amber-50 text-slate-700 hover:text-amber-800 border border-slate-200/80 px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1 transition">
                     <i class="fa-solid fa-key text-amber-600"></i>
-                    <span>קוד גישה</span>
+                    <span>שלח OTP</span>
                 </button>
             `;
 
@@ -1973,6 +2188,512 @@
                 renderTrainerContent();
             }
         }
+
+        function generateSecurePin() {
+            const arr = new Uint32Array(1);
+            window.crypto.getRandomValues(arr);
+            return String(100000 + (arr[0] % 900000));
+        }
+
+        function setWorkoutFilter(filter) {
+            appState.workoutFilter = filter;
+            renderTrainerContent();
+        }
+
+        // =====================================================================
+        // 3-SLIDE ADD TRAINEE WIZARD (אשף הוספת מתאמן בסליידים + סליידרים)
+        // =====================================================================
+        let addWizard = {
+            step: 1,
+            firstName: '',
+            lastName: '',
+            tz: '',
+            phone: '',
+            age: 28,
+            heightCm: 175,
+            weight: 78,
+            targetWeight: 72,
+            bodyFat: 18,
+            waistCm: 84,
+            calorieTarget: 2100,
+            proteinTarget: 155,
+            workoutDays: ['sun', 'tue', 'thu'],
+            pin: '',
+            isSaving: false
+        };
+
+        function openAddTraineeModal() {
+            addWizard = {
+                step: 1,
+                firstName: '',
+                lastName: '',
+                tz: '',
+                phone: '',
+                age: 28,
+                heightCm: 175,
+                weight: 78,
+                targetWeight: 72,
+                bodyFat: 18,
+                waistCm: 84,
+                calorieTarget: 2100,
+                proteinTarget: 155,
+                workoutDays: ['sun', 'tue', 'thu'],
+                pin: generateSecurePin(),
+                isSaving: false
+            };
+            document.getElementById('app-modal').classList.remove('hidden');
+            renderAddTraineeSlide();
+        }
+
+        function wizardSyncStep1Inputs() {
+            const fEl = document.getElementById('wiz-first-name');
+            const lEl = document.getElementById('wiz-last-name');
+            const tzEl = document.getElementById('wiz-tz');
+            const phEl = document.getElementById('wiz-phone');
+            if (fEl) addWizard.firstName = fEl.value.trim();
+            if (lEl) addWizard.lastName = lEl.value.trim();
+            if (tzEl) addWizard.tz = tzEl.value.replace(/\D/g, '');
+            if (phEl) addWizard.phone = phEl.value.trim();
+        }
+
+        function wizardUpdateSlider(field, rawValue) {
+            const val = parseFloat(rawValue);
+            if (isNaN(val)) return;
+            addWizard[field] = val;
+
+            const displayEl = document.getElementById('wiz-val-' + field);
+            if (displayEl) {
+                if (field === 'bodyFat') displayEl.textContent = val.toFixed(1) + '%';
+                else if (field === 'weight' || field === 'targetWeight') displayEl.textContent = val.toFixed(1) + ' ק״ג';
+                else if (field === 'heightCm' || field === 'waistCm') displayEl.textContent = Math.round(val) + ' ס״מ';
+                else if (field === 'age') displayEl.textContent = Math.round(val);
+                else if (field === 'calorieTarget') displayEl.textContent = Math.round(val) + ' קק״ל';
+                else if (field === 'proteinTarget') displayEl.textContent = Math.round(val) + ' גרם';
+            }
+
+            const summaryEl = document.getElementById('wiz-live-metrics-summary');
+            if (summaryEl) {
+                const bmi = calculateBMI(addWizard.weight, addWizard.heightCm);
+                const diff = +(addWizard.targetWeight - addWizard.weight).toFixed(1);
+                const goalLabel = diff < -0.4 ? `חיטוב (${diff} ק״ג)` : diff > 0.4 ? `עלייה במסה (+${diff} ק״ג)` : 'שימור וחיזוק';
+                summaryEl.innerHTML = `<span>BMI: <strong class="tabular-nums">${bmi}</strong></span><span>•</span><span class="text-emerald-700 font-extrabold">${goalLabel}</span>`;
+            }
+        }
+
+        function wizardNudgeSlider(field, delta, min, max) {
+            const next = Math.min(max, Math.max(min, +(Number(addWizard[field]) + delta).toFixed(1)));
+            const sliderEl = document.getElementById('wiz-slider-' + field);
+            if (sliderEl) sliderEl.value = next;
+            wizardUpdateSlider(field, next);
+        }
+
+        function wizardToggleDay(dayKey) {
+            if (addWizard.workoutDays.includes(dayKey)) {
+                addWizard.workoutDays = addWizard.workoutDays.filter(d => d !== dayKey);
+            } else {
+                addWizard.workoutDays.push(dayKey);
+            }
+            renderAddTraineeSlide();
+        }
+
+        function wizardRegeneratePin() {
+            addWizard.pin = generateSecurePin();
+            const pinEl = document.getElementById('wiz-pin');
+            if (pinEl) pinEl.value = addWizard.pin;
+        }
+
+        function wizardNextStep() {
+            if (addWizard.step === 1) {
+                wizardSyncStep1Inputs();
+                if (!addWizard.firstName) {
+                    showToast('נא להזין שם פרטי של המתאמן', 'warning');
+                    return;
+                }
+                if (!addWizard.lastName) {
+                    showToast('נא להזין שם משפחה של המתאמן', 'warning');
+                    return;
+                }
+                if (!isValidIsraeliId(addWizard.tz)) {
+                    showToast('מספר תעודת הזהות אינו תקין (נדרשות 9 ספרות תקניות)', 'warning');
+                    return;
+                }
+                if (!/^05\d{8}$/.test(addWizard.phone.replace(/\D/g, ''))) {
+                    showToast('נא להזין מספר טלפון נייד תקין (05X-XXXXXXX)', 'warning');
+                    return;
+                }
+                addWizard.step = 2;
+                renderAddTraineeSlide();
+            } else if (addWizard.step === 2) {
+                // חישוב אוטומטי מומלץ לקלוריות וחלבון לפי משקל ויעד
+                const baseCals = Math.round((addWizard.weight * 28) / 50) * 50;
+                const diff = addWizard.targetWeight - addWizard.weight;
+                addWizard.calorieTarget = Math.min(4000, Math.max(1300, baseCals + (diff < -0.5 ? -350 : diff > 0.5 ? 300 : 0)));
+                addWizard.proteinTarget = Math.min(250, Math.max(80, Math.round((addWizard.weight * 2) / 5) * 5));
+                addWizard.step = 3;
+                renderAddTraineeSlide();
+            }
+        }
+
+        function wizardPrevStep() {
+            if (addWizard.step === 1) return;
+            if (addWizard.step === 3) {
+                const pinEl = document.getElementById('wiz-pin');
+                if (pinEl) addWizard.pin = pinEl.value.trim();
+            }
+            addWizard.step--;
+            renderAddTraineeSlide();
+        }
+
+        function renderAddTraineeSlide() {
+            const titleEl = document.getElementById('modal-title');
+            const bodyEl = document.getElementById('modal-body');
+            const actionsEl = document.getElementById('modal-actions');
+
+            const stepTitles = {
+                1: 'הוספת מתאמן • פרטים אישיים (1/3)',
+                2: 'הוספת מתאמן • מדדים ויעד (2/3)',
+                3: 'הוספת מתאמן • תוכנית וקוד (3/3)'
+            };
+            titleEl.textContent = stepTitles[addWizard.step];
+
+            const progressBar = `
+                <div class="space-y-1.5 mb-2">
+                    <div class="grid grid-cols-3 gap-1.5">
+                        ${[1, 2, 3].map(s => `
+                            <div class="h-1.5 rounded-full transition-all duration-300 ${s <= addWizard.step ? 'bg-emerald-500' : 'bg-slate-200'}"></div>
+                        `).join('')}
+                    </div>
+                    <div class="flex justify-between text-[10px] font-bold text-slate-400 px-0.5">
+                        <span class="${addWizard.step === 1 ? 'text-slate-900' : ''}">1. פרטים</span>
+                        <span class="${addWizard.step === 2 ? 'text-slate-900' : ''}">2. מדדים</span>
+                        <span class="${addWizard.step === 3 ? 'text-slate-900' : ''}">3. תזונה וקוד</span>
+                    </div>
+                </div>
+            `;
+
+            if (addWizard.step === 1) {
+                bodyEl.innerHTML = `
+                    ${progressBar}
+                    <div class="space-y-3 text-xs animate-view">
+                        <div class="grid grid-cols-2 gap-2">
+                            <div>
+                                <label class="block font-bold text-slate-700 mb-1">שם פרטי</label>
+                                <input type="text" id="wiz-first-name" value="${escapeHTML(addWizard.firstName)}" placeholder="לדוגמה: דוד" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500">
+                            </div>
+                            <div>
+                                <label class="block font-bold text-slate-700 mb-1">שם משפחה</label>
+                                <input type="text" id="wiz-last-name" value="${escapeHTML(addWizard.lastName)}" placeholder="לדוגמה: כהן" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500">
+                            </div>
+                        </div>
+
+                        <div>
+                            <label class="block font-bold text-slate-700 mb-1">מספר תעודת זהות (9 ספרות)</label>
+                            <input type="text" id="wiz-tz" value="${escapeHTML(addWizard.tz)}" maxlength="9" inputmode="numeric" placeholder="הזן 9 ספרות" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 tabular-nums font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500">
+                        </div>
+
+                        <div>
+                            <label class="block font-bold text-slate-700 mb-1">טלפון נייד</label>
+                            <input type="tel" id="wiz-phone" value="${escapeHTML(addWizard.phone)}" placeholder="052-1234567" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 tabular-nums font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-emerald-500">
+                        </div>
+
+                        <div class="bg-slate-50 rounded-2xl p-3 border border-slate-200/70 space-y-2">
+                            <div class="flex items-center justify-between">
+                                <span class="font-bold text-slate-700">גיל</span>
+                                <div class="flex items-center gap-1.5">
+                                    <button type="button" onclick="wizardNudgeSlider('age', -1, 14, 80)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold text-slate-700">-</button>
+                                    <span id="wiz-val-age" class="font-black text-sm text-slate-900 tabular-nums min-w-[2.2rem] text-center">${addWizard.age}</span>
+                                    <button type="button" onclick="wizardNudgeSlider('age', 1, 14, 80)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold text-slate-700">+</button>
+                                </div>
+                            </div>
+                            <input type="range" id="wiz-slider-age" min="14" max="80" step="1" value="${addWizard.age}" oninput="wizardUpdateSlider('age', this.value)" class="fit-slider">
+                        </div>
+                    </div>
+                `;
+                actionsEl.innerHTML = `
+                    <button type="button" onclick="closeModal()" class="bg-slate-100 text-slate-700 text-xs font-bold px-4 py-2.5 rounded-xl">ביטול</button>
+                    <button type="button" onclick="wizardNextStep()" class="flex-1 bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold px-4 py-2.5 rounded-xl flex items-center justify-center gap-1.5">
+                        <span>הבא: מדדים ויעדים</span>
+                        <i class="fa-solid fa-arrow-left text-emerald-400 text-[11px]"></i>
+                    </button>
+                `;
+            } else if (addWizard.step === 2) {
+                const bmi = calculateBMI(addWizard.weight, addWizard.heightCm);
+                const diff = +(addWizard.targetWeight - addWizard.weight).toFixed(1);
+                const goalLabel = diff < -0.4 ? `חיטוב (${diff} ק״ג)` : diff > 0.4 ? `עלייה במסה (+${diff} ק״ג)` : 'שימור וחיזוק';
+
+                bodyEl.innerHTML = `
+                    ${progressBar}
+                    <div class="space-y-2.5 text-xs animate-view">
+                        <div id="wiz-live-metrics-summary" class="bg-emerald-50/90 border border-emerald-200/80 rounded-2xl px-3 py-2 flex items-center justify-center gap-2 text-slate-800 font-bold">
+                            <span>BMI: <strong class="tabular-nums">${bmi}</strong></span>
+                            <span>•</span>
+                            <span class="text-emerald-700 font-extrabold">${goalLabel}</span>
+                        </div>
+
+                        <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-1.5">
+                            <div class="flex items-center justify-between">
+                                <span class="font-bold text-slate-700">גובה</span>
+                                <div class="flex items-center gap-1.5">
+                                    <button type="button" onclick="wizardNudgeSlider('heightCm', -1, 140, 215)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold">-</button>
+                                    <span id="wiz-val-heightCm" class="font-black text-slate-900 tabular-nums min-w-[3.8rem] text-center">${addWizard.heightCm} ס״מ</span>
+                                    <button type="button" onclick="wizardNudgeSlider('heightCm', 1, 140, 215)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold">+</button>
+                                </div>
+                            </div>
+                            <input type="range" id="wiz-slider-heightCm" min="140" max="215" step="1" value="${addWizard.heightCm}" oninput="wizardUpdateSlider('heightCm', this.value)" class="fit-slider">
+                        </div>
+
+                        <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-1.5">
+                            <div class="flex items-center justify-between">
+                                <span class="font-bold text-slate-700">משקל נוכחי</span>
+                                <div class="flex items-center gap-1.5">
+                                    <button type="button" onclick="wizardNudgeSlider('weight', -0.5, 40, 160)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold">-</button>
+                                    <span id="wiz-val-weight" class="font-black text-slate-900 tabular-nums min-w-[4.2rem] text-center">${addWizard.weight.toFixed(1)} ק״ג</span>
+                                    <button type="button" onclick="wizardNudgeSlider('weight', 0.5, 40, 160)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold">+</button>
+                                </div>
+                            </div>
+                            <input type="range" id="wiz-slider-weight" min="40" max="160" step="0.5" value="${addWizard.weight}" oninput="wizardUpdateSlider('weight', this.value)" class="fit-slider">
+                        </div>
+
+                        <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-1.5">
+                            <div class="flex items-center justify-between">
+                                <span class="font-bold text-emerald-800">משקל יעד</span>
+                                <div class="flex items-center gap-1.5">
+                                    <button type="button" onclick="wizardNudgeSlider('targetWeight', -0.5, 40, 150)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold">-</button>
+                                    <span id="wiz-val-targetWeight" class="font-black text-emerald-700 tabular-nums min-w-[4.2rem] text-center">${addWizard.targetWeight.toFixed(1)} ק״ג</span>
+                                    <button type="button" onclick="wizardNudgeSlider('targetWeight', 0.5, 40, 150)" class="w-6 h-6 rounded-lg bg-white border border-slate-200 font-bold">+</button>
+                                </div>
+                            </div>
+                            <input type="range" id="wiz-slider-targetWeight" min="40" max="150" step="0.5" value="${addWizard.targetWeight}" oninput="wizardUpdateSlider('targetWeight', this.value)" class="fit-slider">
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-2">
+                            <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-1.5">
+                                <div class="flex items-center justify-between">
+                                    <span class="font-bold text-slate-700 text-[11px]">אחוז שומן</span>
+                                    <span id="wiz-val-bodyFat" class="font-black text-indigo-700 tabular-nums">${addWizard.bodyFat.toFixed(1)}%</span>
+                                </div>
+                                <input type="range" id="wiz-slider-bodyFat" min="6" max="45" step="0.5" value="${addWizard.bodyFat}" oninput="wizardUpdateSlider('bodyFat', this.value)" class="fit-slider">
+                            </div>
+                            <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-1.5">
+                                <div class="flex items-center justify-between">
+                                    <span class="font-bold text-slate-700 text-[11px]">מותניים</span>
+                                    <span id="wiz-val-waistCm" class="font-black text-slate-900 tabular-nums">${addWizard.waistCm} ס״מ</span>
+                                </div>
+                                <input type="range" id="wiz-slider-waistCm" min="55" max="140" step="1" value="${addWizard.waistCm}" oninput="wizardUpdateSlider('waistCm', this.value)" class="fit-slider">
+                            </div>
+                        </div>
+                    </div>
+                `;
+                actionsEl.innerHTML = `
+                    <button type="button" onclick="wizardPrevStep()" class="bg-slate-100 text-slate-700 text-xs font-bold px-3.5 py-2.5 rounded-xl flex items-center gap-1">
+                        <i class="fa-solid fa-arrow-right text-[10px]"></i>
+                        <span>חזרה</span>
+                    </button>
+                    <button type="button" onclick="wizardNextStep()" class="flex-1 bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold px-4 py-2.5 rounded-xl flex items-center justify-center gap-1.5">
+                        <span>הבא: תזונה וקוד</span>
+                        <i class="fa-solid fa-arrow-left text-emerald-400 text-[11px]"></i>
+                    </button>
+                `;
+            } else if (addWizard.step === 3) {
+                bodyEl.innerHTML = `
+                    ${progressBar}
+                    <div class="space-y-3 text-xs animate-view">
+                        <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-1.5">
+                            <div class="flex items-center justify-between">
+                                <span class="font-bold text-slate-700">יעד קלורי יומי</span>
+                                <span id="wiz-val-calorieTarget" class="font-black text-slate-900 tabular-nums">${addWizard.calorieTarget} קק״ל</span>
+                            </div>
+                            <input type="range" id="wiz-slider-calorieTarget" min="1200" max="4000" step="50" value="${addWizard.calorieTarget}" oninput="wizardUpdateSlider('calorieTarget', this.value)" class="fit-slider">
+                        </div>
+
+                        <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-1.5">
+                            <div class="flex items-center justify-between">
+                                <span class="font-bold text-slate-700">יעד חלבון יומי</span>
+                                <span id="wiz-val-proteinTarget" class="font-black text-indigo-700 tabular-nums">${addWizard.proteinTarget} גרם</span>
+                            </div>
+                            <input type="range" id="wiz-slider-proteinTarget" min="60" max="260" step="5" value="${addWizard.proteinTarget}" oninput="wizardUpdateSlider('proteinTarget', this.value)" class="fit-slider">
+                        </div>
+
+                        <div class="bg-slate-50 rounded-2xl p-2.5 border border-slate-200/70 space-y-2">
+                            <div class="flex items-center justify-between">
+                                <span class="font-bold text-slate-700">ימי אימון בשבוע</span>
+                                <span class="text-[10px] font-extrabold text-emerald-700">${addWizard.workoutDays.length} אימונים</span>
+                            </div>
+                            <div class="grid grid-cols-7 gap-1">
+                                ${DAYS_OF_WEEK.map(d => {
+                                    const active = addWizard.workoutDays.includes(d.key);
+                                    return `
+                                        <button type="button" onclick="wizardToggleDay('${d.key}')" class="py-2 rounded-xl font-extrabold text-xs border transition ${
+                                            active ? 'bg-slate-900 text-emerald-400 border-slate-900' : 'bg-white text-slate-500 border-slate-200'
+                                        }">${d.short}</button>
+                                    `;
+                                }).join('')}
+                            </div>
+                        </div>
+
+                        <div class="bg-amber-50/70 rounded-2xl p-3 border border-amber-200/80 space-y-1.5">
+                            <div class="flex items-center justify-between">
+                                <label class="font-bold text-slate-800">קוד גישה אישי למתאמן (6 ספרות)</label>
+                                <button type="button" onclick="wizardRegeneratePin()" class="text-[11px] font-bold text-amber-800 hover:underline">
+                                    <i class="fa-solid fa-shuffle ml-0.5"></i>קוד חדש
+                                </button>
+                            </div>
+                            <input type="text" id="wiz-pin" value="${escapeHTML(addWizard.pin)}" maxlength="8" inputmode="numeric" class="w-full bg-white border border-amber-300 rounded-xl px-3 py-2 tabular-nums font-black text-slate-900 tracking-widest text-center text-base">
+                        </div>
+                    </div>
+                `;
+                actionsEl.innerHTML = `
+                    <button type="button" onclick="wizardPrevStep()" ${addWizard.isSaving ? 'disabled' : ''} class="bg-slate-100 text-slate-700 text-xs font-bold px-3.5 py-2.5 rounded-xl flex items-center gap-1">
+                        <i class="fa-solid fa-arrow-right text-[10px]"></i>
+                        <span>חזרה</span>
+                    </button>
+                    <button type="button" onclick="submitWizardNewTrainee()" ${addWizard.isSaving ? 'disabled' : ''} class="flex-1 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-extrabold px-4 py-2.5 rounded-xl flex items-center justify-center gap-1.5 shadow-xs">
+                        <i class="fa-solid ${addWizard.isSaving ? 'fa-spinner fa-spin' : 'fa-circle-check'}"></i>
+                        <span>${addWizard.isSaving ? 'שומר מתאמן...' : 'צור כרטיס מתאמן'}</span>
+                    </button>
+                `;
+            }
+        }
+
+        async function submitWizardNewTrainee() {
+            if (addWizard.isSaving) return;
+
+            const pinEl = document.getElementById('wiz-pin');
+            if (pinEl) addWizard.pin = pinEl.value.trim();
+
+            if (addWizard.pin.length < 4) {
+                showToast('קוד הגישה חייב להכיל לפחות 4 ספרות', 'warning');
+                return;
+            }
+
+            addWizard.isSaving = true;
+            renderAddTraineeSlide();
+
+            const fullName = `${addWizard.firstName} ${addWizard.lastName}`.trim();
+            const weight = Number(addWizard.weight);
+            const targetWeight = Number(addWizard.targetWeight);
+            const diff = +(targetWeight - weight).toFixed(1);
+            const goalType = diff < -0.4 ? 'loss' : diff > 0.4 ? 'gain' : 'maintain';
+            const goalTitle = diff < -0.4 ? `חיטוב וירידה ל-${targetWeight} ק״ג` : diff > 0.4 ? `עלייה במסה ל-${targetWeight} ק״ג` : `שימור וחיזוק (${targetWeight} ק״ג)`;
+            const estMuscle = +Math.max(20, weight * (1 - addWizard.bodyFat / 100) * 0.55).toFixed(1);
+            const newId = 't-' + Date.now();
+
+            const newTrainee = {
+                id: newId,
+                name: fullName,
+                tzLast4: addWizard.tz.slice(-4),
+                phone: addWizard.phone,
+                age: Math.round(addWizard.age),
+                heightCm: Math.round(addWizard.heightCm),
+                goalType,
+                goalTitle,
+                targetWeight,
+                metrics: {
+                    weight,
+                    bodyFat: Number(addWizard.bodyFat),
+                    muscleMass: estMuscle,
+                    waistCm: Math.round(addWizard.waistCm),
+                    chestArmCm: '98 / 34.0',
+                    weeklyRate: diff < 0 ? -0.45 : diff > 0 ? 0.35 : 0
+                },
+                historyWeights: [weight],
+                weeklyCoachNote: `ברוך הבא ${addWizard.firstName}! התוכנית השבועית שלך מוכנה, נצא לדרך יחד 💪`,
+                weeklyPlan: createDefaultWeeklyPlan(addWizard.workoutDays),
+                nutrition: {
+                    calorieTarget: Math.round(addWizard.calorieTarget),
+                    caloriesConsumed: 0,
+                    proteinTarget: Math.round(addWizard.proteinTarget),
+                    proteinConsumed: 0,
+                    carbsTarget: Math.round((addWizard.calorieTarget * 0.42) / 4),
+                    carbsConsumed: 0,
+                    fatsTarget: Math.round((addWizard.calorieTarget * 0.25) / 9),
+                    fatsConsumed: 0,
+                    waterGlasses: 0,
+                    waterTarget: 10,
+                    meals: []
+                },
+                healthSync: true
+            };
+
+            const ok = await syncTrainerChangesToCloud(newTrainee, addWizard.tz, addWizard.pin);
+            addWizard.isSaving = false;
+
+            if (!ok) {
+                renderAddTraineeSlide();
+                return;
+            }
+
+            // ניקוי חיפוש קודם כדי שהמתאמן החדש יוצג מיד ברשימה
+            appState.searchQuery = '';
+            const searchInput = document.getElementById('trainee-search-input');
+            if (searchInput) searchInput.value = '';
+            const clearBtn = document.getElementById('clear-search-btn');
+            if (clearBtn) clearBtn.classList.add('hidden');
+
+            const existingIdx = trainees.findIndex(item => item.id === newId);
+            if (existingIdx >= 0) trainees[existingIdx] = newTrainee;
+            else trainees.push(newTrainee);
+
+            appState.selectedTraineeId = newId;
+            renderTrainerDashboard();
+            showToast(`המתאמן ${fullName} נוסף בהצלחה!`);
+            showSharePinModal(fullName, addWizard.phone, addWizard.pin);
+        }
+
+        function openResetTraineePinModal() {
+            const t = getActiveTrainee();
+            if (!t) return;
+            const newPin = generateSecurePin();
+            const modal = document.getElementById('app-modal');
+            document.getElementById('modal-title').textContent = `הנפקת קוד גישה חדש עבור ${escapeHTML(t.name)}`;
+            document.getElementById('modal-body').innerHTML = `
+                <p class="text-xs text-slate-600">קוד הגישה הקודם שמור מוצפן ואינו גלוי. ניתן להנפיק קוד חדש ולשלוח אותו ישירות למתאמן:</p>
+                <input type="text" id="reset-pin-input" value="${newPin}" maxlength="8" inputmode="numeric" class="w-full bg-amber-50 border border-amber-300 rounded-xl px-3 py-2.5 tabular-nums font-black text-slate-900 tracking-widest text-center text-base">
+            `;
+            document.getElementById('modal-actions').innerHTML = `
+                <button type="button" onclick="closeModal()" class="bg-slate-100 text-slate-700 text-xs font-bold px-4 py-2.5 rounded-xl">ביטול</button>
+                <button type="button" onclick="confirmResetTraineePin()" class="bg-slate-900 text-white text-xs font-extrabold px-4 py-2.5 rounded-xl">שמור והצג קוד לשליחה</button>
+            `;
+            modal.classList.remove('hidden');
+        }
+
+        async function confirmResetTraineePin() {
+            const t = getActiveTrainee();
+            const pin = document.getElementById('reset-pin-input').value.trim();
+            if (!t || pin.length < 4) {
+                showToast('נא להזין קוד תקין של לפחות 4 ספרות', 'warning');
+                return;
+            }
+            if (await syncTrainerChangesToCloud(t, null, pin)) {
+                showSharePinModal(t.name, t.phone, pin);
+            }
+        }
+
+        function showSharePinModal(name, phone, pin) {
+            const appUrl = window.location.href.split('#')[0];
+            const cleanWaPhone = '972' + phone.replace(/\D/g, '').replace(/^0/, '');
+            const waText = encodeURIComponent(
+                `היי ${name} 💪\nנפתח עבורך כרטיס אישי ומאובטח באפליקציית *FitCoach IL*!\n\n🔗 כניסה לאפליקציה:\n${appUrl}\n\n🔐 פרטי ההתחברות האישיים שלך:\n• מספר תעודת הזהות שלך\n• טלפון: ${phone}\n• קוד גישה אישי: *${pin}*\n\nשמור קוד זה לעצמך!`
+            );
+            const modal = document.getElementById('app-modal');
+            document.getElementById('modal-title').textContent = 'הכרטיס נוצר! שלח קוד למתאמן';
+            document.getElementById('modal-body').innerHTML = `
+                <div class="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-center space-y-1">
+                    <div class="text-[11px] font-bold text-emerald-800">קוד גישה אישי עבור ${escapeHTML(name)}:</div>
+                    <div class="text-2xl font-black tracking-widest text-slate-900 tabular-nums">${escapeHTML(pin)}</div>
+                    <div class="text-[10px] text-emerald-700">הקוד הוצפן בשרת ולא יוצג שוב לאחר הסגירה.</div>
+                </div>
+                <a href="https://wa.me/${cleanWaPhone}?text=${waText}" target="_blank" rel="noopener" class="w-full bg-[#25D366] hover:bg-[#20bd5a] text-white font-extrabold text-xs py-3 rounded-2xl flex items-center justify-center gap-2 shadow-xs transition">
+                    <i class="fa-brands fa-whatsapp text-base"></i>
+                    <span>שלח קישור וקוד גישה בוואטסאפ</span>
+                </a>
+            `;
+            document.getElementById('modal-actions').innerHTML = `
+                <button type="button" onclick="closeModal()" class="bg-slate-900 text-white text-xs font-extrabold px-4 py-2.5 rounded-xl">סגור</button>
+            `;
+            modal.classList.remove('hidden');
+        }
+
         async function addExerciseToTrainee(e) {
             e.preventDefault();
             const t = getActiveTrainee();
@@ -2402,7 +3123,7 @@
 
                         <div class="bg-slate-50 rounded-2xl p-3.5 space-y-2 text-xs border border-slate-100">
                             <div class="flex justify-between">
-                                <span class="text-slate-500">מספר זהות (SHA-256 + Server Pepper):</span>
+                                <span class="text-slate-500">מספר זהות (מוצפן):</span>
                                 <span class="tabular-nums font-extrabold text-slate-900" dir="ltr">${maskIsraeliId(t)}</span>
                             </div>
                             <div class="flex justify-between">
@@ -2411,7 +3132,7 @@
                             </div>
                             <div class="flex justify-between">
                                 <span class="text-slate-500">הגנת גישה וניתוק:</span>
-                                <span class="font-extrabold text-emerald-700">RLS + ניתוק אוטומטי 30 דק׳</span>
+                                <span class="font-extrabold text-emerald-700">ניתוק אוטומטי לאחר 30 דק׳</span>
                             </div>
                             <div class="flex justify-between">
                                 <span class="text-slate-500">מודל שימוש ותשלומים:</span>
@@ -2661,9 +3382,9 @@
             document.getElementById('modal-body').innerHTML = `
                 <p class="text-xs">אפליקציית <strong>FitCoach IL</strong> פועלת בהתאם לחוק הגנת הפרטיות ותקנות אבטחת מידע (התשע״ז-2017) בישראל:</p>
                 <ul class="list-disc pr-4 space-y-1.5 text-xs">
-                    <li><strong>הצפנת צד-שרת (SHA-256 + Pepper & bcrypt):</strong> תעודת הזהות וקוד הגישה לעולם אינם נשמרים בגלוי.</li>
-                    <li><strong>בקרת הרשאות קשיחה (RLS):</strong> טבלת המתאמנים חסומה לחלוטין לגישה ציבורית.</li>
-                    <li><strong>ניתוק אוטומטי והגנת Brute-Force:</strong> נעילה לאחר 5 ניסיונות כושלים וניתוק לאחר 30 דקות.</li>
+                    <li><strong>הצפנת מידע רגיש:</strong> תעודת הזהות וקוד הגישה מוצפנים בצד השרת ואינם נשמרים בגלוי.</li>
+                    <li><strong>בקרת הרשאות מחמירה:</strong> הגישה לנתונים מוגבלת למשתמש המאומת ולמאמן האישי בלבד.</li>
+                    <li><strong>ניתוק אוטומטי והגנת ניחוש:</strong> נעילה לאחר 5 ניסיונות כושלים וניתוק לאחר 30 דקות.</li>
                     <li><strong>ללא סליקה:</strong> האפליקציה אינה אוספת פרטי אשראי ואינה מבצעת חיובים כספיים.</li>
                 </ul>
             `;
@@ -2720,23 +3441,14 @@
                 const lastActivity = Number(localStorage.getItem(LAST_ACTIVITY_STORAGE) || '0');
                 const isActivityExpired = lastActivity > 0 && (Date.now() - lastActivity > INACTIVITY_LIMIT_MS);
 
-                // 1. שחזור אוטומטי של סשן מאמן (Supabase Auth) ברענון דף
+                // 1. שחזור אוטומטי של סשן מאמן (Supabase Auth) ברענון דף או חזרה מקישור מייל
                 const { data: { session } } = await sb.auth.getSession();
                 if (session && session.user) {
-                    if (isActivityExpired) {
+                    if (isActivityExpired && !window.location.hash.includes('access_token') && !window.location.search.includes('code=')) {
                         await sb.auth.signOut().catch(() => {});
                         localStorage.removeItem(LAST_ACTIVITY_STORAGE);
                     } else {
-                        volatileSession = {
-                            role: 'trainer',
-                            trainerEmail: session.user.email || '',
-                            tz: '',
-                            phone: '',
-                            pin: ''
-                        };
-                        await loadAllTraineesForAuthenticatedTrainer();
-                        appState.isRestoringSession = false;
-                        navigateToAuthenticatedRole('trainer');
+                        await completeTrainerLogin(session.user, null);
                         return;
                     }
                 }
